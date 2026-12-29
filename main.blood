@@ -1,0 +1,40 @@
+/// Bloodify desktop entry point. Wires live macOS window, desktop dialogs,
+/// filesystem, and AVFoundation playback providers.
+namespace bloodify
+
+/// Returns the first positional directory argument, skipping runner flags such as
+/// `--headless-render <path>` and `--frames <n>`.
+priv fn startup_folder_arg(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless-render" || a == "--frames" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--") {
+            i += 1u64
+            continue
+        }
+        return .Some(a.clone())
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host, Playback.Live } {
+        let state = State {}
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Bloodify", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let scene = ui.Scene.new<Msg>(WINDOW_W, WINDOW_H)
+        if startup_folder_arg(std.os.args()) is .Some(folder) {
+            let sink = ui.dispatch_prepare(mut scene)
+            let sink2 = update(mut state, .LoadFolder { path: folder }, move sink)
+            ui.dispatch_enqueue(mut scene, move sink2)
+        }
+        ui.Window.run_with(mut sh, mut scene, mut state, 16u64, draw, update)
+        Playback.shutdown()
+        0u8
+    }
+}
