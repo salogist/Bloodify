@@ -436,11 +436,9 @@ priv fn draw_right_pane(s: State, mut v: ui.View<Msg>) {
 
     v.col("queue_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
         v.row("tab_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-            v.col("tabs_wrap", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug }) { mut v =>
-                ui.kit.tabs(mut v, "right_tabs", ["Queue", "Lyrics"], tab_idx, .Underline, .Dark, { i =>
-                    if i == 0u64 { Msg.SetTab { tab: .Queue } } else { Msg.SetTab { tab: .Lyrics } }
-                })
-            }
+            ui.kit.tabs(mut v, "right_tabs", ["Queue", "Lyrics"], tab_idx, .Pill, .Dark, { i =>
+                if i == 0u64 { Msg.SetTab { tab: .Queue } } else { Msg.SetTab { tab: .Lyrics } }
+            })
             v.space()
             match s.tab {
                 .Queue => {
@@ -460,6 +458,7 @@ priv fn draw_right_pane(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        ui.kit.divider_h(mut v, "tab_div", .Dark)
         match s.tab {
             .Queue => draw_queue_body(s, indices, mut v)
             .Lyrics => draw_lyrics_body(s, mut v)
