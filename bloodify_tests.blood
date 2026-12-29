@@ -178,3 +178,48 @@ test "prev restarts track after threshold else goes to previous" {
         assert s.current == .Some(0u64)
     }
 }
+
+test "parse_lyrics parses synced LRC with multi-tags, offset, and sorting" {
+    let raw = "[ti:Crimson]\n[ar:Signal]\n[offset:500]\n[00:10.50][00:30.00]Chorus\n[00:05.25]Intro line\n[00:15.125]Verse\n"
+    let lyr = parse_lyrics(raw)
+    assert lyr.kind is .Synced
+    assert lyr.lines.len() == 4u64
+    // Offset +500ms shifts each timestamp 0.5s earlier.
+    assert lyr.lines[0u64].text == "Intro line"
+    assert lyr.lines[0u64].time_s == 4.75
+    assert lyr.lines[1u64].text == "Chorus"
+    assert lyr.lines[1u64].time_s == 10.0
+    assert lyr.lines[2u64].text == "Verse"
+    assert lyr.lines[3u64].text == "Chorus"
+    assert lyr.lines[3u64].time_s == 29.5
+
+    assert active_lyric_index(lyr, 2.0) is .None
+    assert active_lyric_index(lyr, 5.0) == .Some(0u64)
+    assert active_lyric_index(lyr, 10.0) == .Some(1u64)
+    assert active_lyric_index(lyr, 40.0) == .Some(3u64)
+}
+
+test "parse_lyrics falls back to plain lyrics and handles empty input" {
+    let plain = parse_lyrics("Line one\n\nLine two\n")
+    assert plain.kind is .Plain
+    assert plain.lines.len() == 2u64
+    assert active_lyric_index(plain, 10.0) is .None
+
+    let empty = parse_lyrics("   \n\n  ")
+    assert empty.kind is .None
+    assert empty.lines.is_empty()
+}
+
+test "load_sidecar_lyrics prefers lrc over txt via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/songs")?
+        std.sys.write_text("/songs/demo.txt", "Plain line")?
+        std.sys.write_text("/songs/demo.lrc", "[00:01.00]Synced line")?
+        let .Some(lyr) = load_sidecar_lyrics("/songs/demo.mp3") else {
+            assert false
+            return
+        }
+        assert lyr.kind is .Synced
+        assert lyr.lines[0u64].text == "Synced line"
+    }
+}
