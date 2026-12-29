@@ -40,6 +40,8 @@ number stripping, uppercase format badge). Duration is populated by the
 - Files without `Artist - Title` naming fall back to the parent folder name as
   the artist label (or `Unknown Artist`), and embedded tags such as album art,
   year, or ID3 titles are not displayed.
-- Track durations for unplayed rows remain unknown (`--:--`) until loaded; if
+- Track durations are probed via `Playback.probe_duration` when a folder or file
+  is added (using `AVAudioFile` on macOS without decoding audio samples), and
+  fall back to `--:--` only when the backend returns zero or unsupported. If
   users later need full tag indexing or persistent playlists, a follow-up ADR
   can introduce tag parsing or a JSON index without changing the UI contract.
