@@ -7,6 +7,12 @@ pub const VOLUME_STEP: f32 = 0.05
 pub const PREV_RESTART_THRESHOLD_S: f64 = 3.0
 pub const SPECTRUM_BARS: u64 = 24u64
 
+@derive(Copy, Eq, Show)
+pub enum RightTab {
+    Queue
+    Lyrics
+}
+
 @derive(Eq, Show)
 pub enum Msg {
     OpenFolder
@@ -14,18 +20,23 @@ pub enum Msg {
     LoadFolder { path: str }
     SearchChanged { text: str }
     ClearSearch
+    SetTab { tab: RightTab }
+    ToggleTab
     SelectTrack { index: u64 }
     TogglePlayPause
     Stop
     Next
     Prev
     SeekRatio { ratio: f32 }
+    SeekToSeconds { seconds: f64 }
     SeekDelta { seconds: f64 }
     SetVolume { volume: f32 }
     AdjustVolume { delta: f32 }
     ToggleMute
     ToggleShuffle
     CycleRepeat
+    RevealCurrent
+    ShowWindow
     Tick
     ClearError
     Quit
@@ -36,6 +47,7 @@ pub struct State {
     pub current: Option<u64> = .None
     pub folder_name: str = ""
     pub search: str = ""
+    pub tab: RightTab = .Queue
     pub is_playing: bool = false
     pub position_s: f64 = 0.0
     pub duration_s: f64 = 0.0
@@ -50,6 +62,12 @@ pub struct State {
     pub tick_phase: u64 = 0u64
     pub error: Option<str> = .None
     pub tick_armed: bool = false
+    pub lyrics: Lyrics = Lyrics.empty()
+    pub cover_rgba: Option<ArtworkData> = .None
+    pub cover_image: Option<ui.ImageId> = .None
+    pub artwork_dirty: bool = false
+    pub np_dirty: bool = false
+    pub show_window_req: bool = false
 }
 
 priv fn clamp_volume(v: f32) -> f32 {
@@ -105,7 +123,32 @@ priv fn push_spectrum(mut s: State, level: f32) {
     }
 }
 
-priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { Playback } {
+/// Prefers synced `.lrc` sidecar, then synced embedded lyrics, then plain sidecar, then plain embedded.
+priv fn load_track_lyrics(path: str) -> Lyrics needs { Playback, std.sys.Fs } {
+    let sidecar = load_sidecar_lyrics(path)
+    let sidecar_synced = match sidecar {
+        .Some(sc) => sc.kind is .Synced
+        .None => false
+    }
+    if sidecar_synced {
+        return sidecar.unwrap_or(Lyrics.empty())
+    }
+    if Playback.extract_lyrics(path) is .Some(raw) {
+        let embedded = parse_lyrics(raw)
+        if embedded.kind is .Synced {
+            return move embedded
+        }
+        if sidecar is .Some(_) {
+            return sidecar.unwrap_or(Lyrics.empty())
+        }
+        if !(embedded.kind is .None) {
+            return move embedded
+        }
+    }
+    sidecar ?? Lyrics.empty()
+}
+
+priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { Playback, std.sys.Fs } {
     if index >= s.tracks.len() { return }
     let path = s.tracks[index].path.clone()
     let load_err: Option<AudioError> = try {
@@ -119,6 +162,7 @@ priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { 
             s.is_playing = false
             clear_spectrum(mut s)
             s.error = .Some(format_audio_error(move err))
+            s.np_dirty = true
         }
         .None => {
             Playback.set_volume(effective_volume(s))
@@ -129,6 +173,10 @@ priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { 
             if dur > 0.0 {
                 s.tracks[index].duration_s = dur
             }
+            s.cover_rgba = Playback.extract_artwork(path)
+            s.artwork_dirty = true
+            s.lyrics = load_track_lyrics(path)
+            s.np_dirty = true
             let play_err: Option<AudioError> = try {
                 Playback.play()?
                 Option.None
@@ -185,6 +233,10 @@ priv fn load_folder_into(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs 
             s.position_s = 0.0
             s.duration_s = 0.0
             s.current = .None
+            s.lyrics = Lyrics.empty()
+            s.cover_rgba = .None
+            s.artwork_dirty = true
+            s.np_dirty = true
             clear_spectrum(mut s)
             s.folder_name = folder_label(path)
             s.search = ""
@@ -206,7 +258,7 @@ priv fn load_folder_into(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs 
     }
 }
 
-priv fn append_files(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { Playback } {
+priv fn append_files(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { Playback, std.sys.Fs } {
     let first_new: Option<u64> = .None
     let added: u64 = 0u64
     for i in 0..paths.len() {
@@ -232,6 +284,39 @@ priv fn append_files(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) need
         if first_new is .Some(idx) {
             load_and_play(mut s, idx, mut cmds)
         }
+    }
+}
+
+/// Converts an OS menu bar or media-key command into a `Msg` and dispatches it through `update`.
+pub fn apply_remote_cmd(
+    mut s: State,
+    cmd: RemoteCmd,
+    move cmds: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> needs { Playback, ui.desktop.Host, std.sys.Fs } {
+    match cmd {
+        .None => move cmds
+        .TogglePlayPause => update(mut s, .TogglePlayPause, move cmds)
+        .Play => {
+            if !s.is_playing {
+                update(mut s, .TogglePlayPause, move cmds)
+            } else {
+                move cmds
+            }
+        }
+        .Pause => {
+            if s.is_playing {
+                update(mut s, .TogglePlayPause, move cmds)
+            } else {
+                move cmds
+            }
+        }
+        .Next => update(mut s, .Next, move cmds)
+        .Prev => update(mut s, .Prev, move cmds)
+        .ToggleShuffle => update(mut s, .ToggleShuffle, move cmds)
+        .CycleRepeat => update(mut s, .CycleRepeat, move cmds)
+        .ShowWindow => update(mut s, .ShowWindow, move cmds)
+        .Quit => update(mut s, .Quit, move cmds)
+        .Seek { seconds } => update(mut s, .SeekToSeconds { seconds }, move cmds)
     }
 }
 
@@ -286,8 +371,18 @@ pub fn update(
             }
         }
         .LoadFolder { path } => load_folder_into(mut s, path, mut cmds)
-        .SearchChanged { text } => s.search = move text
+        .SearchChanged { text } => {
+            s.search = move text
+            s.tab = .Queue
+        }
         .ClearSearch => s.search = ""
+        .SetTab { tab } => s.tab = tab
+        .ToggleTab => {
+            s.tab = match s.tab {
+                .Queue => .Lyrics
+                .Lyrics => .Queue
+            }
+        }
         .SelectTrack { index } => load_and_play(mut s, index, mut cmds)
         .TogglePlayPause => {
             if s.current is .None {
@@ -298,6 +393,7 @@ pub fn update(
                 Playback.pause()
                 s.is_playing = false
                 s.position_s = Playback.position()
+                s.np_dirty = true
                 clear_spectrum(mut s)
             } else {
                 let res: Option<AudioError> = try { Playback.play()?; Option.None } catch { err => Option.Some(err) }
@@ -305,6 +401,7 @@ pub fn update(
                     .None => {
                         s.is_playing = true
                         s.error = .None
+                        s.np_dirty = true
                         schedule_tick(mut s, mut cmds)
                     }
                     .Some(err) => s.error = .Some(format_audio_error(move err))
@@ -315,6 +412,7 @@ pub fn update(
             Playback.stop()
             s.is_playing = false
             s.position_s = 0.0
+            s.np_dirty = true
             clear_spectrum(mut s)
         }
         .Next => {
@@ -330,6 +428,7 @@ pub fn update(
             if s.current is .Some(_) && s.position_s > PREV_RESTART_THRESHOLD_S {
                 Playback.seek(0.0)
                 s.position_s = 0.0
+                s.np_dirty = true
             } else if compute_prev_index(s.current, s.tracks.len()) is .Some(idx) {
                 load_and_play(mut s, idx, mut cmds)
             }
@@ -340,6 +439,15 @@ pub fn update(
                 let target = clamped.to_f64() * s.duration_s
                 Playback.seek(target)
                 s.position_s = target
+                s.np_dirty = true
+            }
+        }
+        .SeekToSeconds { seconds } => {
+            if s.current is .Some(_) && s.duration_s > 0.0 && std.f64.is_finite(seconds) {
+                let target = if seconds < 0.0 { 0.0 } else if seconds > s.duration_s { s.duration_s } else { seconds }
+                Playback.seek(target)
+                s.position_s = target
+                s.np_dirty = true
             }
         }
         .SeekDelta { seconds } => {
@@ -348,6 +456,7 @@ pub fn update(
                 let target = if raw < 0.0 { 0.0 } else if raw > s.duration_s { s.duration_s } else { raw }
                 Playback.seek(target)
                 s.position_s = target
+                s.np_dirty = true
             }
         }
         .SetVolume { volume } => {
@@ -379,6 +488,20 @@ pub fn update(
         }
         .ToggleShuffle => s.shuffle = !s.shuffle
         .CycleRepeat => s.repeat = s.repeat.next()
+        .RevealCurrent => {
+            if s.current is .Some(idx) && idx < s.tracks.len() {
+                let res: Option<ui.desktop.Error> = try {
+                    ui.desktop.reveal_file(s.tracks[idx].path)?
+                    Option.None
+                } catch {
+                    err => Option.Some(err)
+                }
+                if res is .Some(err) {
+                    s.error = .Some(format_desktop_error(move err))
+                }
+            }
+        }
+        .ShowWindow => s.show_window_req = true
         .Tick => {
             s.tick_armed = false
             if s.is_playing {
@@ -392,6 +515,7 @@ pub fn update(
                         .None => {
                             s.is_playing = false
                             s.position_s = s.duration_s
+                            s.np_dirty = true
                             clear_spectrum(mut s)
                         }
                     }

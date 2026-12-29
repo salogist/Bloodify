@@ -1,8 +1,8 @@
-/// Native GPU user interface for Bloodify built on `pkg/ui`, `ui.kit`, and `ui.canvas`.
+/// Native GPU user interface for Bloodify built on `pkg/ui`, `ui.kit`, `ui.canvas`, and `motion`.
 namespace bloodify
 
-pub const WINDOW_W: f32 = 940.0
-pub const WINDOW_H: f32 = 620.0
+pub const WINDOW_W: f32 = 960.0
+pub const WINDOW_H: f32 = 640.0
 
 // Studio obsidian palette paired with Blood's crimson accent.
 priv fn col_bg() -> ui.Color { ui.Color.from_rgb(0x0b0b0fu32, 1.0) }
@@ -33,19 +33,16 @@ priv fn paint_vinyl(progress: f32, playing: bool, mut c: ui.canvas.Ctx) {
     let center = ui.canvas.Pt.new(cx, cy)
     let tau = motion.TAU
 
-    // Subtle concentric vinyl grooves.
     let groove_radii: [f32; 5] = [84.0, 74.0, 64.0, 54.0, 44.0]
     let groove_col = ui.Color.from_rgb(0x2a2a3au32, 0.72)
     for r in groove_radii {
         c.arc(center, r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.0, ink: groove_col })
     }
 
-    // Center crimson disc ring and spindle dot.
     c.arc(center, 28.0, 0.0, tau, ui.canvas.StrokeStyle { width: 8.0, ink: col_accent() })
     c.arc(center, 18.0, 0.0, tau, ui.canvas.StrokeStyle { width: 3.0, ink: col_accent_hi() })
     c.arc(center, 5.0, 0.0, tau, ui.canvas.StrokeStyle { width: 5.0, ink: col_bg() })
 
-    // Outer track progress ring.
     let track_bg = ui.Color.from_rgb(0x262636u32, 1.0)
     c.arc(center, 94.0, 0.0, tau, ui.canvas.StrokeStyle { width: 3.0, ink: track_bg })
     let clamped = ui.clamp01(progress)
@@ -56,7 +53,6 @@ priv fn paint_vinyl(progress: f32, playing: bool, mut c: ui.canvas.Ctx) {
         )
     }
 
-    // Sheen arc spins smoothly on the GPU while playing.
     let drift: ui.canvas.Drift = if playing {
         .Spin { rad_per_s: 1.4 }
     } else {
@@ -162,12 +158,19 @@ priv fn draw_now_playing(s: State, mut v: ui.View<Msg>) {
         border_w: 1.0
         border: .Some(col_border())
     })
+    let glow_alpha = v.spring("art_glow", if s.is_playing { 0.70 } else { 0.28 }, motion.REFLOW)
+    let art_scale = v.spring("art_scale", if s.is_playing { 1.0 } else { 0.96 }, motion.SETTLE)
     let art_st = v.style(ui.Style {
         bg: .Some(col_surface())
         radius: 20.0
         corners: .Squircle
-        border_w: 1.0
-        border: .Some(if s.is_playing { col_accent().with_alpha(0.55) } else { col_border() })
+        border_w: 1.5
+        border: .Some(if s.is_playing { col_accent().with_alpha(glow_alpha) } else { col_border() })
+        clip_children: true
+        scale: art_scale
+        shadow_blur: if s.is_playing { 18.0 } else { 6.0 }
+        shadow_dy: 6.0
+        shadow_alpha: if s.is_playing { 0.35 } else { 0.18 }
     })
     let eyebrow_st = v.style(ui.Style {
         font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
@@ -181,11 +184,12 @@ priv fn draw_now_playing(s: State, mut v: ui.View<Msg>) {
         font: ui.Font.sized(13.0, ui.FACE_USER)
         color: .Some(col_muted())
     })
-    let progress = if s.duration_s > 0.0 {
-        (s.position_s / s.duration_s).to_f32()
+    let raw_progress = if s.duration_s > 0.0 {
+        ui.clamp01((s.position_s / s.duration_s).to_f32())
     } else {
         0.0
     }
+    let progress = v.spring("ring_progress", raw_progress, motion.GLIDE)
 
     let (title, artist, format, pos_label): (str, str, str, str) = match s.current {
         .Some(idx) => {
@@ -199,12 +203,22 @@ priv fn draw_now_playing(s: State, mut v: ui.View<Msg>) {
         .None => ("Nothing Playing", "Open a folder or add files", "", "")
     }
 
-    v.col("now_playing", ui.Box { w: .Fixed { pt: 308.0 }, h: .Fill, gap: 16.0, align: .Center, style: panel_st }) { mut v =>
+    v.col("now_playing", ui.Box { w: .Fixed { pt: 316.0 }, h: .Fill, gap: 16.0, align: .Center, style: panel_st }) { mut v =>
         v.text("eyebrow", "NOW PLAYING", eyebrow_st)
         v.stack("art_frame", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fixed { pt: 224.0 }, align: .Center, justify: .Center, style: art_st }) { mut v =>
-            v.canvas("vinyl", ui.Size { w: 204.0, h: 204.0 }) { mut c, _ =>
-                paint_vinyl(progress, s.is_playing, mut c)
+            match s.cover_image {
+                .Some(img_id) => {
+                    v.image("cover_art", ui.Size { w: 224.0, h: 224.0 }, img_id)
+                }
+                .None => {
+                    v.canvas("vinyl", ui.Size { w: 204.0, h: 204.0 }) { mut c, _ =>
+                        paint_vinyl(progress, s.is_playing, mut c)
+                    }
+                }
             }
+        }
+        if s.cover_image is .Some(_) {
+            ui.kit.progress_bar(mut v, "art_progress", progress, 224.0, .Dark)
         }
         v.col("meta", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
             v.text("np_title", title, title_st)
@@ -214,10 +228,15 @@ priv fn draw_now_playing(s: State, mut v: ui.View<Msg>) {
             v.row("meta_badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 ui.kit.badge(mut v, "fmt_badge", format, .Accent, .Dark)
                 ui.kit.badge(mut v, "idx_badge", pos_label, .Neutral, .Dark)
+                if !(s.lyrics.kind is .None) {
+                    let lyr_tag = if s.lyrics.kind is .Synced { "LRC" } else { "TXT" }
+                    ui.kit.badge(mut v, "lyr_badge", lyr_tag, .Ok, .Dark)
+                }
+                ui.kit.icon_button(mut v, "reveal_btn", "Reveal in Finder", "folder", .Sm, .Ghost, .Dark, .RevealCurrent)
             }
         }
         v.space()
-        v.canvas("viz", ui.Size { w: 248.0, h: 52.0 }) { mut c, _ =>
+        v.canvas("viz", ui.Size { w: 256.0, h: 52.0 }) { mut c, _ =>
             paint_visualizer(s.spectrum, s.is_playing, mut c)
         }
     }
@@ -246,7 +265,7 @@ priv fn draw_empty_state(s: State, mut v: ui.View<Msg>) {
     })
     v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         if s.tracks.is_empty() {
-            v.col("empty_card", ui.Box { w: .Fixed { pt: 416.0 }, h: .Hug, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+            v.col("empty_card", ui.Box { w: .Fixed { pt: 424.0 }, h: .Hug, gap: 14.0, align: .Center, style: card_st }) { mut v =>
                 v.system_symbol("empty_icon", "music.note.list", 40.0, 32.0, 2u8, .Color { color: col_accent() })
                 v.text("empty_title", "Your library is empty", heading_st)
                 v.text("empty_body", "MP3, M4A, AAC, WAV, AIFF, FLAC, and CAF supported.", body_st)
@@ -257,8 +276,8 @@ priv fn draw_empty_state(s: State, mut v: ui.View<Msg>) {
                     v.text("l_space", "Play", hint_st)
                     ui.kit.kbd(mut v, "k_open", "Cmd+O", .Dark)
                     v.text("l_open", "Open", hint_st)
-                    ui.kit.kbd(mut v, "k_seek", "Left/Right", .Dark)
-                    v.text("l_seek", "Seek", hint_st)
+                    ui.kit.kbd(mut v, "k_lyr", "L", .Dark)
+                    v.text("l_lyr", "Lyrics", hint_st)
                 }
             }
         } else {
@@ -272,82 +291,178 @@ priv fn draw_empty_state(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_queue(s: State, mut v: ui.View<Msg>) {
+priv fn draw_queue_body(s: State, indices: Vec<u64>, mut v: ui.View<Msg>) {
+    if indices.is_empty() {
+        draw_empty_state(s, mut v)
+        return
+    }
+    let row_base = v.style(ui.Style {
+        bg: .Some(col_bg())
+        hover_bg: .Some(col_surface())
+        pressed_bg: .Some(col_surface_hover())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let row_active = v.style(ui.Style {
+        bg: .Some(col_accent_soft())
+        hover_bg: .Some(col_accent().with_alpha(0.22))
+        pressed_bg: .Some(col_accent().with_alpha(0.28))
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(col_accent().with_alpha(0.45))
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let num_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(col_dim()) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(col_text()) })
+    let title_active_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(col_accent_hi()) })
+    let artist_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(col_muted()) })
+    let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(col_muted()) })
+
+    v.scroll("track_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        for k in 0..indices.len() {
+            let idx = indices[k]
+            let t = s.tracks[idx]
+            let is_active = s.current == .Some(idx)
+            let row_st = if is_active { row_active } else { row_base }
+            let display_num = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
+            v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: row_st }) { mut v =>
+                v.on_click(.SelectTrack { index: idx })
+                if is_active {
+                    let sym = if s.is_playing { "speaker.wave.2.fill" } else { "pause.fill" }
+                    v.system_symbol("ind", sym, 22.0, 13.0, 2u8, .Color { color: col_accent_hi() })
+                } else {
+                    v.text_box("num", display_num, .Fixed { pt: 22.0 }, .Hug, num_st)
+                }
+                v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("title", t.title, if is_active { title_active_st } else { title_st })
+                    v.text("artist", t.artist, artist_st)
+                }
+                ui.kit.badge(mut v, "fmt", t.format, if is_active { .Accent } else { .Neutral }, .Dark)
+                v.text_box("dur", format_time(t.duration_s, true), .Fixed { pt: 48.0 }, .Hug, dur_st)
+            }
+        }
+    }
+}
+
+priv fn draw_lyrics_body(s: State, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_surface())
+        radius: 14.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(col_border())
+        pad: ui.Insets.all(28.0)
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_USER), color: .Some(col_muted()) })
+
+    if s.lyrics.kind is .None || s.lyrics.lines.is_empty() {
+        v.col("no_lyrics_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("no_lyrics_card", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+                v.system_symbol("lyr_empty_icon", "quote.bubble", 34.0, 28.0, 2u8, .Color { color: col_dim() })
+                v.text("lyr_empty_title", "No lyrics available", heading_st)
+                v.text("lyr_empty_body", "Place a matching .lrc or .txt file next to the track.", body_st)
+            }
+        }
+        return
+    }
+
+    let ts_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(col_dim()) })
+    let ts_active_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(col_accent_hi()) })
+    let line_active_st = v.style(ui.Style { font: ui.Font.sized(16.5, ui.FACE_SEMIBOLD), color: .Some(col_text()) })
+    let line_near_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(col_muted()) })
+    let line_far_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_USER), color: .Some(col_dim().with_alpha(0.62)) })
+    let row_base = v.style(ui.Style {
+        bg: .Some(col_bg())
+        hover_bg: .Some(col_surface())
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let row_active = v.style(ui.Style {
+        bg: .Some(col_accent_soft())
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(col_accent().with_alpha(0.45))
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+
+    if s.lyrics.kind is .Synced {
+        let active = active_lyric_index(s.lyrics, s.position_s)
+        let focus_i: u64 = active ?? 0u64
+        let total = s.lyrics.lines.len()
+        // Keep the active line centered inside a readable 11-line viewport without scroll jitter.
+        let win_start = if focus_i > 4u64 { focus_i - 4u64 } else { 0u64 }
+        let win_end = std.num.min<u64>(total, win_start + 11u64)
+
+        v.col("synced_lyrics", ui.Box { w: .Fill, h: .Fill, gap: 6.0, justify: .Center }) { mut v =>
+            for i in win_start..win_end {
+                let line = s.lyrics.lines[i]
+                let is_active = active == .Some(i)
+                let dist = if i >= focus_i { i - focus_i } else { focus_i - i }
+                let text_st = if is_active {
+                    line_active_st
+                } else if dist <= 2u64 {
+                    line_near_st
+                } else {
+                    line_far_st
+                }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: if is_active { row_active } else { row_base } }) { mut v =>
+                    v.on_click(.SeekToSeconds { seconds: line.time_s })
+                    v.text_box("ts", format_time(line.time_s, false), .Fixed { pt: 44.0 }, .Hug, if is_active { ts_active_st } else { ts_st })
+                    v.text("txt", line.text, text_st)
+                }
+            }
+        }
+    } else {
+        v.scroll("plain_lyrics", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..s.lyrics.lines.len() {
+                v.text("pl_$i", s.lyrics.lines[i].text, line_near_st)
+            }
+        }
+    }
+}
+
+priv fn draw_right_pane(s: State, mut v: ui.View<Msg>) {
     let pane_st = v.style(ui.Style {
         bg: .Some(col_bg())
-        pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 10.0, specified: true }
-    })
-    let head_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-        color: .Some(col_dim())
+        pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 10.0, specified: true }
     })
     let count_st = v.style(ui.Style {
         font: ui.Font.sized(11.5, ui.FACE_MONO)
         color: .Some(col_dim())
     })
     let indices = filtered_indices(s.tracks, s.search)
-    let count_label = if s.search.trim().is_empty() {
-        "${s.tracks.len()} tracks"
-    } else {
-        "${indices.len()} of ${s.tracks.len()}"
-    }
+    let tab_idx: u64 = if s.tab is .Queue { 0u64 } else { 1u64 }
 
     v.col("queue_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
-        v.row("queue_head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-            v.text("q_label", "QUEUE", head_st)
+        v.row("tab_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("tabs_wrap", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug }) { mut v =>
+                ui.kit.tabs(mut v, "right_tabs", ["Queue", "Lyrics"], tab_idx, .Underline, .Dark, { i =>
+                    if i == 0u64 { Msg.SetTab { tab: .Queue } } else { Msg.SetTab { tab: .Lyrics } }
+                })
+            }
             v.space()
-            v.text("q_count", count_label, count_st)
-        }
-        ui.kit.divider_h(mut v, "q_div", .Dark)
-        if indices.is_empty() {
-            draw_empty_state(s, mut v)
-        } else {
-            let row_base = v.style(ui.Style {
-                bg: .Some(col_bg())
-                hover_bg: .Some(col_surface())
-                pressed_bg: .Some(col_surface_hover())
-                radius: 8.0
-                pad: ui.Insets.xy(10.0, 8.0)
-            })
-            let row_active = v.style(ui.Style {
-                bg: .Some(col_accent_soft())
-                hover_bg: .Some(col_accent().with_alpha(0.22))
-                pressed_bg: .Some(col_accent().with_alpha(0.28))
-                radius: 8.0
-                border_w: 1.0
-                border: .Some(col_accent().with_alpha(0.45))
-                pad: ui.Insets.xy(10.0, 8.0)
-            })
-            let num_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(col_dim()) })
-            let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(col_text()) })
-            let title_active_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(col_accent_hi()) })
-            let artist_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(col_muted()) })
-            let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(col_muted()) })
-
-            v.scroll("track_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                for k in 0..indices.len() {
-                    let idx = indices[k]
-                    let t = s.tracks[idx]
-                    let is_active = s.current == .Some(idx)
-                    let row_st = if is_active { row_active } else { row_base }
-                    let display_num = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
-                    v.row_ix(idx, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: row_st }) { mut v =>
-                        v.on_click(.SelectTrack { index: idx })
-                        if is_active {
-                            let sym = if s.is_playing { "speaker.wave.2.fill" } else { "pause.fill" }
-                            v.system_symbol("ind", sym, 22.0, 13.0, 2u8, .Color { color: col_accent_hi() })
-                        } else {
-                            v.text_box("num", display_num, .Fixed { pt: 22.0 }, .Hug, num_st)
-                        }
-                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("title", t.title, if is_active { title_active_st } else { title_st })
-                            v.text("artist", t.artist, artist_st)
-                        }
-                        ui.kit.badge(mut v, "fmt", t.format, if is_active { .Accent } else { .Neutral }, .Dark)
-                        v.text_box("dur", format_time(t.duration_s, true), .Fixed { pt: 48.0 }, .Hug, dur_st)
+            match s.tab {
+                .Queue => {
+                    let count_label = if s.search.trim().is_empty() {
+                        "${s.tracks.len()} tracks"
+                    } else {
+                        "${indices.len()} of ${s.tracks.len()}"
+                    }
+                    v.text("q_count", count_label, count_st)
+                }
+                .Lyrics => {
+                    match s.lyrics.kind {
+                        .Synced => ui.kit.badge(mut v, "sync_badge", "Time-synced LRC", .Accent, .Dark)
+                        .Plain => ui.kit.badge(mut v, "plain_badge", "Plain text", .Neutral, .Dark)
+                        .None => v.text("l_empty", "0 lines", count_st)
                     }
                 }
             }
+        }
+        match s.tab {
+            .Queue => draw_queue_body(s, indices, mut v)
+            .Lyrics => draw_lyrics_body(s, mut v)
         }
     }
 }
@@ -412,6 +527,8 @@ priv fn draw_transport(s: State, mut v: ui.View<Msg>) {
                 ui.kit.icon_button(mut v, "repeat", s.repeat.label(), rep_sym, .Md, rep_kind, .Dark, .CycleRepeat)
             }
             v.row("vol_right", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                let lyr_kind: ui.kit.ButtonKind = if s.tab is .Lyrics { .Danger } else { .Ghost }
+                ui.kit.icon_button(mut v, "lyr_toggle", "Toggle lyrics", "quote.bubble", .Sm, lyr_kind, .Dark, .ToggleTab)
                 let mute_sym = if s.muted || s.volume <= 0.01 { "speaker.slash.fill" } else { "speaker.wave.2.fill" }
                 ui.kit.icon_button(mut v, "mute", "Toggle mute", mute_sym, .Sm, .Ghost, .Dark, .ToggleMute)
                 ui.kit.slider(mut v, "volume", "Volume", vol_value, vol_spec, .Dark, { vol => Msg.SetVolume { volume: vol } })
@@ -425,6 +542,8 @@ priv fn bind_shortcuts(mut v: ui.View<Msg>) {
     v.key(.Char { ch: ' ' }, ui.Mods {}, .TogglePlayPause)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .OpenFolder)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .AddFiles)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .RevealCurrent)
+    v.key(.Char { ch: 'l' }, ui.Mods {}, .ToggleTab)
     v.key(.Char { ch: 'n' }, ui.Mods {}, .Next)
     v.key(.Char { ch: 'p' }, ui.Mods {}, .Prev)
     v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMute)
@@ -449,7 +568,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_error_banner(s, mut v)
         v.row("main_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_now_playing(s, mut v)
-            draw_queue(s, mut v)
+            draw_right_pane(s, mut v)
         }
         draw_transport(s, mut v)
     }
