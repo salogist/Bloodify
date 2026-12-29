@@ -69,7 +69,7 @@ priv fn code_to_error(code: i32, path: str) -> AudioError {
     }
 }
 
-pub layer Playback.Live: Playback {
+pub layer Playback.Live: Playback needs { AudioSys } {
     fn load(path: str) fails { AudioError } {
         let bs: [u8] = path
         let code = AudioSys.load(bs)
