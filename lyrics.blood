@@ -1,0 +1,214 @@
+/// Pure-Blood lyrics model, LRC time-synced parser, active-line lookup,
+/// and sidecar `.lrc` / `.txt` loader (`std.sys.Fs`).
+namespace bloodify
+
+@derive(Copy, Eq, Show)
+pub enum LyricsKind {
+    None
+    Plain
+    Synced
+}
+
+@derive(Eq, Show)
+pub struct LyricLine {
+    pub time_s: f64 = 0.0
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct Lyrics {
+    pub kind: LyricsKind = .None
+    pub lines: Vec<LyricLine> = []
+}
+
+pub fn Lyrics.empty() -> Lyrics {
+    Lyrics { kind: .None, lines: [] }
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len() >= 3u64 && bs[0u64] == 0xefu8 && bs[1u64] == 0xbbu8 && bs[2u64] == 0xbfu8 {
+        s[3u64..bs.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_digits_u64(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > bs.len() { return .None }
+    let val: u64 = 0u64
+    for i in start..end {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses an LRC timestamp body inside `[...]`, such as `"01:23.45"`, `"01:23.456"`, or `"02:10"`.
+priv fn parse_lrc_timestamp(tag: str) -> Option<f64> {
+    let bs: [u8] = tag
+    let colon = tag.find(":") catch { NotFound {} => return .None }
+    if colon == 0u64 || colon + 1u64 >= bs.len() { return .None }
+    let .Some(mins) = parse_digits_u64(bs, 0u64, colon) else { return .None }
+
+    let dot_opt: Option<u64> = try { Option.Some(tag.find(".")?) } catch { NotFound {} => Option.None }
+    match dot_opt {
+        .Some(dot) => {
+            if dot <= colon + 1u64 || dot + 1u64 >= bs.len() { return .None }
+            let .Some(secs) = parse_digits_u64(bs, colon + 1u64, dot) else { return .None }
+            let frac_len = dot + 1u64
+            let frac_end = bs.len()
+            let digits = frac_end - frac_len
+            if digits == 0u64 || digits > 3u64 { return .None }
+            let .Some(frac_val) = parse_digits_u64(bs, frac_len, frac_end) else { return .None }
+            let divisor = if digits == 1u64 {
+                10.0
+            } else if digits == 2u64 {
+                100.0
+            } else {
+                1000.0
+            }
+            .Some(mins.to_f64() * 60.0 + secs.to_f64() + frac_val.to_f64() / divisor)
+        }
+        .None => {
+            let .Some(secs) = parse_digits_u64(bs, colon + 1u64, bs.len()) else { return .None }
+            .Some(mins.to_f64() * 60.0 + secs.to_f64())
+        }
+    }
+}
+
+/// Parses an `[offset:+/-ms]` LRC tag in milliseconds, returning `.None` for other tags.
+priv fn parse_offset_ms(tag: str) -> Option<f64> {
+    let lower = std.text.ascii_lower_str(tag.trim())
+    if !lower.starts_with("offset:") { return .None }
+    let raw = lower[7u64..lower.len()].trim()
+    let val = std.num.parse_i64(raw) catch { Malformed { .. } | std.Overflow {} => return .None }
+    .Some(val.to_f64())
+}
+
+/// Parses LRC time-synced lyrics or falls back to plain line-by-line lyrics.
+/// Standard LRC `[offset:ms]` shifts positive offsets earlier (`time - offset_ms / 1000`).
+pub fn parse_lyrics(raw: str) -> Lyrics {
+    let cleaned = strip_utf8_bom(raw)
+    if cleaned.trim().is_empty() {
+        return Lyrics.empty()
+    }
+
+    let raw_lines = cleaned.lines()
+    let synced: Vec<LyricLine> = []
+    let plain: Vec<LyricLine> = []
+    let offset_ms: f64 = 0.0
+    let saw_timestamp = false
+
+    for i in 0..raw_lines.len() {
+        let line = raw_lines[i].trim()
+        if line.is_empty() { continue }
+
+        let bs: [u8] = line
+        let pos: u64 = 0u64
+        let stamps: Vec<f64> = []
+        let skip_meta = false
+
+        while pos < bs.len() && bs[pos] == '[' {
+            let close_opt: Option<u64> = try { Option.Some(line.find_from("]", pos + 1u64)?) } catch { NotFound {} => Option.None }
+            let .Some(close) = close_opt else { break }
+            let tag = line[(pos + 1u64)..close]
+            if parse_lrc_timestamp(tag) is .Some(t_s) {
+                stamps.push(t_s)
+                saw_timestamp = true
+                pos = close + 1u64
+            } else if parse_offset_ms(tag) is .Some(ms) {
+                offset_ms = ms
+                skip_meta = true
+                pos = close + 1u64
+            } else {
+                // Skip non-timestamp metadata tags like [ar:...], [ti:...], [al:...], [by:...].
+                if tag.contains(":") && stamps.is_empty() {
+                    skip_meta = true
+                    pos = close + 1u64
+                } else {
+                    break
+                }
+            }
+        }
+
+        if !stamps.is_empty() {
+            let text = line[pos..bs.len()].trim()
+            if !text.is_empty() {
+                for j in 0..stamps.len() {
+                    synced.push(LyricLine { time_s: stamps[j], text: text.clone() })
+                }
+            }
+        } else if !skip_meta {
+            plain.push(LyricLine { time_s: 0.0, text: line })
+        }
+    }
+
+    if saw_timestamp && !synced.is_empty() {
+        let shift_s = offset_ms / 1000.0
+        for i in 0..synced.len() {
+            let adjusted = synced[i].time_s - shift_s
+            synced[i].time_s = if adjusted < 0.0 { 0.0 } else { adjusted }
+        }
+        std.Vec.sort_by_key(mut synced, { l => (l.time_s * 1000.0).to_u64() })
+        return Lyrics { kind: .Synced, lines: move synced }
+    }
+
+    if !plain.is_empty() {
+        Lyrics { kind: .Plain, lines: move plain }
+    } else {
+        Lyrics.empty()
+    }
+}
+
+/// Returns the active lyric index for `position_s` using a slight 80 ms lead so transitions
+/// feel responsive against playback polling. Returns `.None` for non-synced lyrics or before
+/// the first timestamped line.
+pub fn active_lyric_index(lyrics: Lyrics, position_s: f64) -> Option<u64> {
+    if !(lyrics.kind is .Synced) || lyrics.lines.is_empty() {
+        return .None
+    }
+    let lookahead = position_s + 0.08
+    let active: Option<u64> = .None
+    for i in 0..lyrics.lines.len() {
+        if lyrics.lines[i].time_s <= lookahead {
+            active = .Some(i)
+        } else {
+            break
+        }
+    }
+    active
+}
+
+/// Returns candidate sidecar lyric paths (`.lrc`, `.LRC`, `.txt`) beside `track_path`.
+pub fn sidecar_lyrics_paths(track_path: str) -> Vec<str> {
+    let ext = file_ext_lower(track_path)
+    let stem: str = if !ext.is_empty() && track_path.len() > ext.len() + 1u64 {
+        track_path[0u64..(track_path.len() - ext.len() - 1u64)].clone()
+    } else {
+        track_path.clone()
+    }
+    ["$stem.lrc", "$stem.LRC", "$stem.txt"]
+}
+
+/// Loads and parses sidecar lyrics if a matching `.lrc`, `.LRC`, or `.txt` file exists.
+pub fn load_sidecar_lyrics(track_path: str) -> Option<Lyrics> needs { std.sys.Fs } {
+    let candidates = sidecar_lyrics_paths(track_path)
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(p)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+        }
+        if text_opt is .Some(text) {
+            let parsed = parse_lyrics(text)
+            if !(parsed.kind is .None) {
+                return .Some(move parsed)
+            }
+        }
+    }
+    .None
+}
