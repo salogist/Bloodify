@@ -1,6 +1,6 @@
 Package {
     name: "bloodify"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodify.main"
     caps: [.Env, .Fs, .Stdio]
     test_caps: [.Env, .Fs, .Stdio]
@@ -11,12 +11,12 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["bloodify_audio_*"]
+        symbols: ["bloodify_audio_*", "bloodify_macos_*"]
         common: Link { include_dirs: ["native"] }
         macos: Link {
             c_sources: ["native/audio_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AVFoundation", "Foundation"]
+            frameworks: ["AVFoundation", "AppKit", "CoreGraphics", "Foundation", "ImageIO", "MediaPlayer"]
         }
         linux: Link {
             c_sources: ["native/audio_stub.c"]

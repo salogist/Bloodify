@@ -1,10 +1,14 @@
-/// Injectable audio playback service with a native macOS AVFoundation layer
-/// (`Playback.Live`) and a deterministic in-memory test double (`Playback.Memory`).
+/// Injectable audio playback, artwork/lyrics extraction, and OS media-control service
+/// with a native macOS AVFoundation/MediaPlayer layer (`Playback.Live`) and a deterministic
+/// in-memory test double (`Playback.Memory`).
 namespace bloodify
 
 priv const AUDIO_OK: i32 = 0i32
 priv const AUDIO_ERR_UNSUPPORTED: i32 = -1i32
 priv const AUDIO_ERR_INVALID_ARG: i32 = -2i32
+pub const ARTWORK_SIDE: u64 = 448u64
+pub const ARTWORK_MAX_BYTES: u64 = 802816u64
+priv const LYRICS_MAX_BYTES: u64 = 262144u64
 
 @derive(Eq, Show)
 pub enum AudioError {
@@ -12,6 +16,27 @@ pub enum AudioError {
     InvalidPath { message: str }
     LoadFailed { message: str }
     PlayFailed { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RemoteCmd {
+    None
+    TogglePlayPause
+    Play
+    Pause
+    Next
+    Prev
+    ToggleShuffle
+    CycleRepeat
+    ShowWindow
+    Quit
+    Seek { seconds: f64 }
+}
+
+pub struct ArtworkData {
+    pub rgba: Vec<u8>
+    pub w: u32
+    pub h: u32
 }
 
 pub extern service AudioSys {
@@ -41,6 +66,30 @@ pub extern service AudioSys {
     fn probe_duration(path: [u8]) -> f64 = "bloodify_audio_probe_duration"
     @target(os = "macos", os = "linux", os = "windows")
     fn shutdown() = "bloodify_audio_shutdown"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn extract_artwork(path: [u8], mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 =
+        "bloodify_audio_extract_artwork"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn extract_lyrics(path: [u8], mut out_utf8: [u8]) -> i32 = "bloodify_audio_extract_lyrics"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn macos_setup() = "bloodify_macos_setup"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn macos_poll_cmd(mut out_seek_s: f64) -> i32 = "bloodify_macos_poll_cmd"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn macos_update_now_playing(
+        title: [u8],
+        artist: [u8],
+        duration_s: f64,
+        position_s: f64,
+        playing: i32,
+        rgba: [u8],
+        w: u32,
+        h: u32,
+    ) = "bloodify_macos_update_now_playing"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn macos_show_window() = "bloodify_macos_show_window"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn macos_shutdown() = "bloodify_macos_shutdown"
 }
 
 pub service Playback {
@@ -56,6 +105,21 @@ pub service Playback {
     fn did_finish() -> bool
     fn level() -> f32
     fn probe_duration(path: str) -> f64
+    fn extract_artwork(path: str) -> Option<ArtworkData>
+    fn extract_lyrics(path: str) -> Option<str>
+    fn setup_os_integration()
+    fn poll_remote_cmd() -> RemoteCmd
+    fn update_now_playing(
+        title: str,
+        artist: str,
+        duration_s: f64,
+        position_s: f64,
+        playing: bool,
+        rgba: [u8],
+        w: u32,
+        h: u32,
+    )
+    fn show_window()
     fn shutdown()
 }
 
@@ -66,6 +130,22 @@ priv fn code_to_error(code: i32, path: str) -> AudioError {
         AudioError.InvalidPath { message: "Invalid audio path: $path" }
     } else {
         AudioError.LoadFailed { message: "Could not load audio file: $path" }
+    }
+}
+
+priv fn decode_remote_cmd(code: i32, seek_s: f64) -> RemoteCmd {
+    match code {
+        1i32 => .TogglePlayPause
+        2i32 => .Play
+        3i32 => .Pause
+        4i32 => .Next
+        5i32 => .Prev
+        6i32 => .ToggleShuffle
+        7i32 => .CycleRepeat
+        8i32 => .ShowWindow
+        9i32 => .Quit
+        10i32 => .Seek { seconds: seek_s }
+        _ => .None
     }
 }
 
@@ -93,7 +173,56 @@ pub layer Playback.Live: Playback needs { AudioSys } {
         let bs: [u8] = path
         AudioSys.probe_duration(bs)
     }
-    fn shutdown() { AudioSys.shutdown() }
+    fn extract_artwork(path: str) -> Option<ArtworkData> {
+        let bs: [u8] = path
+        let rgba = Vec.filled<u8>(ARTWORK_MAX_BYTES, 0u8)
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let res = AudioSys.extract_artwork(bs, mut rgba.view_mut(), mut w, mut h)
+        if res == 1i32 && w > 0u32 && h > 0u32 {
+            .Some(ArtworkData { rgba: move rgba, w, h })
+        } else {
+            .None
+        }
+    }
+    fn extract_lyrics(path: str) -> Option<str> {
+        let bs: [u8] = path
+        let buf = Vec.filled<u8>(LYRICS_MAX_BYTES, 0u8)
+        let n = AudioSys.extract_lyrics(bs, mut buf.view_mut())
+        if n <= 0i32 { return .None }
+        let len = n.to_u64()
+        let text = std.text.from_utf8_slice(buf.view_of()[0u64..len]) catch { Malformed { .. } => return .None }
+        if text.trim().is_empty() { .None } else { .Some(text) }
+    }
+    fn setup_os_integration() { AudioSys.macos_setup() }
+    fn poll_remote_cmd() -> RemoteCmd {
+        let seek_s: f64 = 0.0
+        let code = AudioSys.macos_poll_cmd(mut seek_s)
+        decode_remote_cmd(code, seek_s)
+    }
+    fn update_now_playing(
+        title: str,
+        artist: str,
+        duration_s: f64,
+        position_s: f64,
+        playing: bool,
+        rgba: [u8],
+        w: u32,
+        h: u32,
+    ) {
+        let tb: [u8] = title
+        let ab: [u8] = artist
+        AudioSys.macos_update_now_playing(
+            tb, ab, duration_s, position_s,
+            if playing { 1i32 } else { 0i32 },
+            rgba, w, h,
+        )
+    }
+    fn show_window() { AudioSys.macos_show_window() }
+    fn shutdown() {
+        AudioSys.macos_shutdown()
+        AudioSys.shutdown()
+    }
 }
 
 priv struct MemPlaybackState {
@@ -109,6 +238,10 @@ priv struct MemPlaybackState {
     play_count: u64 = 0u64
     pause_count: u64 = 0u64
     stop_count: u64 = 0u64
+    embedded_lyrics: Option<str> = .None
+    remote_queue: Vec<RemoteCmd> = []
+    np_title: str = ""
+    np_updates: u64 = 0u64
 }
 
 pub service MemPlaybackCtrl {
@@ -117,8 +250,12 @@ pub service MemPlaybackCtrl {
     fn set_finished(done: bool)
     fn set_level(meter: f32)
     fn set_fail_load(should_fail: bool)
+    fn set_embedded_lyrics(text: Option<str>)
+    fn push_remote_cmd(cmd: RemoteCmd)
     fn last_path() -> str
     fn last_volume() -> f32
+    fn last_np_title() -> str
+    fn np_updates() -> u64
     fn load_count() -> u64
     fn play_count() -> u64
     fn pause_count() -> u64
@@ -183,6 +320,36 @@ pub layer Playback.Memory: Playback, MemPlaybackCtrl {
     fn did_finish() -> bool { st.with_mutex { s => s.finished } }
     fn level() -> f32 { st.with_mutex { s => if s.playing { s.meter } else { 0.0 } } }
     fn probe_duration(_path: str) -> f64 { st.with_mutex { s => s.dur } }
+    fn extract_artwork(_path: str) -> Option<ArtworkData> { .None }
+    fn extract_lyrics(_path: str) -> Option<str> { st.with_mutex { s => s.embedded_lyrics.clone() } }
+    fn setup_os_integration() {}
+    fn poll_remote_cmd() -> RemoteCmd {
+        st.with_mutex { mut s =>
+            if s.remote_queue.is_empty() {
+                .None
+            } else {
+                let first = s.remote_queue[0u64]
+                s.remote_queue.drop_front(1u64)
+                first
+            }
+        }
+    }
+    fn update_now_playing(
+        title: str,
+        _artist: str,
+        _duration_s: f64,
+        _position_s: f64,
+        _playing: bool,
+        _rgba: [u8],
+        _w: u32,
+        _h: u32,
+    ) {
+        st.with_mutex { mut s =>
+            s.np_title = title.clone()
+            s.np_updates += 1u64
+        }
+    }
+    fn show_window() {}
     fn shutdown() { st.with_mutex { mut s => s.playing = false } }
 
     fn set_duration(seconds: f64) { st.with_mutex { mut s => s.dur = seconds } }
@@ -195,8 +362,12 @@ pub layer Playback.Memory: Playback, MemPlaybackCtrl {
     }
     fn set_level(meter: f32) { st.with_mutex { mut s => s.meter = meter } }
     fn set_fail_load(should_fail: bool) { st.with_mutex { mut s => s.fail_load = should_fail } }
+    fn set_embedded_lyrics(text: Option<str>) { st.with_mutex { mut s => s.embedded_lyrics = text.clone() } }
+    fn push_remote_cmd(cmd: RemoteCmd) { st.with_mutex { mut s => s.remote_queue.push(cmd) } }
     fn last_path() -> str { st.with_mutex { s => s.loaded_path.clone() } }
     fn last_volume() -> f32 { st.with_mutex { s => s.vol } }
+    fn last_np_title() -> str { st.with_mutex { s => s.np_title.clone() } }
+    fn np_updates() -> u64 { st.with_mutex { s => s.np_updates } }
     fn load_count() -> u64 { st.with_mutex { s => s.load_count } }
     fn play_count() -> u64 { st.with_mutex { s => s.play_count } }
     fn pause_count() -> u64 { st.with_mutex { s => s.pause_count } }
