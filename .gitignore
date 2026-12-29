@@ -1,0 +1,38 @@
+# Build outputs and Blood caches
+target/
+build/
+out/
+bloodify
+*.o
+*.a
+*.dylib
+*.so
+*.dSYM/
+.blood/
+.cache/
+*.k2
+*.lock.tmp
+
+# Test & preview artifacts
+*.png
+!docs/assets/*.png
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.aiff
+*.aac
+*.caf
+
+# OS & editor files
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local config
+.env
+.env.*
