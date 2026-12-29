@@ -1,5 +1,6 @@
 /// Bloodify desktop entry point. Wires live macOS window, desktop dialogs,
-/// filesystem, and AVFoundation playback providers.
+/// filesystem, AVFoundation playback, GPU cover artwork textures, menu bar,
+/// and MediaPlayer remote command synchronization.
 namespace bloodify
 
 /// Returns the first positional directory argument, skipping runner flags such as
@@ -21,19 +22,148 @@ priv fn startup_folder_arg(args: Vec<str>) -> Option<str> {
     .None
 }
 
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn sync_cover_texture(
+    mut sh: ui.Window,
+    mut state: State,
+    mut scene: ui.Scene<Msg>,
+) needs { ui.WindowHost } {
+    if !state.artwork_dirty { return }
+    state.artwork_dirty = false
+    match state.cover_rgba {
+        .Some(art) => {
+            let next_id = match state.cover_image {
+                .Some(prev_id) => sh.replace_image(prev_id, art.rgba.view_of(), art.w.to_u64(), art.h.to_u64())
+                .None => sh.upload_image(art.rgba.view_of(), art.w.to_u64(), art.h.to_u64())
+            }
+            state.cover_image = if next_id.is_none() { .None } else { .Some(next_id) }
+        }
+        .None => {
+            if state.cover_image is .Some(prev_id) {
+                sh.release_image(prev_id)
+                state.cover_image = .None
+            }
+        }
+    }
+    scene.invalidate()
+}
+
+priv fn sync_now_playing_and_badge(mut state: State, headless: bool) needs { Playback, ui.desktop.Host } {
+    if !state.np_dirty { return }
+    state.np_dirty = false
+    if headless { return }
+    let (title, artist): (str, str) = match state.current {
+        .Some(idx) => {
+            if idx < state.tracks.len() {
+                (state.tracks[idx].title.clone(), state.tracks[idx].artist.clone())
+            } else {
+                ("", "")
+            }
+        }
+        .None => ("", "")
+    }
+    let empty: Vec<u8> = []
+    match state.cover_rgba {
+        .Some(art) => {
+            Playback.update_now_playing(
+                title, artist, state.duration_s, state.position_s, state.is_playing,
+                art.rgba.view_of(), art.w, art.h,
+            )
+        }
+        .None => {
+            Playback.update_now_playing(
+                title, artist, state.duration_s, state.position_s, state.is_playing,
+                empty.view_of(), 0u32, 0u32,
+            )
+        }
+    }
+    let badge: Option<str> = if state.is_playing { .Some("▶") } else { .None }
+    let _badge_ok: bool = try {
+        ui.desktop.set_dock_badge(badge)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+priv fn drain_remote_cmds(
+    mut state: State,
+    mut scene: ui.Scene<Msg>,
+) needs { Playback, ui.desktop.Host, std.sys.Fs } {
+    let drained: u64 = 0u64
+    while drained < 16u64 {
+        let cmd = Playback.poll_remote_cmd()
+        if cmd is .None { break }
+        let sink = ui.dispatch_prepare(mut scene)
+        let sink2 = apply_remote_cmd(mut state, cmd, move sink)
+        ui.dispatch_enqueue(mut scene, move sink2)
+        scene.invalidate()
+        drained += 1u64
+    }
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host, Playback.Live } {
-        let state = State {}
-        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Bloodify", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        let args = std.os.args()
+        let headless = has_flag(args, "--headless-render")
+        let show_lyrics = has_flag(args, "--lyrics")
+        let state = State { tab: if show_lyrics { .Lyrics } else { .Queue } }
+
+        let mode = ui.SurfaceMode.Standard {
+            min_w_pt: 820.0
+            min_h_pt: 560.0
+        }
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Bloodify", ui.tokens.Theme.Dark, mode)
         if !sh.is_open() { return 2u8 }
         defer sh.close()
+
+        if !headless {
+            Playback.setup_os_integration()
+        }
+
         let scene = ui.Scene.new<Msg>(WINDOW_W, WINDOW_H)
-        if startup_folder_arg(std.os.args()) is .Some(folder) {
+        if startup_folder_arg(args) is .Some(folder) {
             let sink = ui.dispatch_prepare(mut scene)
             let sink2 = update(mut state, .LoadFolder { path: folder }, move sink)
             ui.dispatch_enqueue(mut scene, move sink2)
         }
-        ui.Window.run_with(mut sh, mut scene, mut state, 16u64, draw, update)
+
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+            32u64,
+            ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+        )
+        let text = ui.OutlineText {}
+        let open = true
+        while open && !scene.quit {
+            drain_remote_cmds(mut state, mut scene)
+            if state.show_window_req {
+                state.show_window_req = false
+                sh.set_visible(true)
+                Playback.show_window()
+            }
+            sync_cover_texture(mut sh, mut state, mut scene)
+            sync_now_playing_and_badge(mut state, headless)
+
+            let kind = scene.step_host_with(state, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+            if scene.quit { break }
+
+            open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, draw, update)
+            }
+        }
+        if state.cover_image is .Some(img_id) {
+            sh.release_image(img_id)
+        }
         Playback.shutdown()
         0u8
     }

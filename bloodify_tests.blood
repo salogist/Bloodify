@@ -223,3 +223,57 @@ test "load_sidecar_lyrics prefers lrc over txt via MemFs" {
         assert lyr.lines[0u64].text == "Synced line"
     }
 }
+
+test "apply_remote_cmd handles menu bar and media key commands" {
+    provide { Playback.Memory, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let s = State { tracks: make_sample_tracks() }
+        let _ = send_msg(mut s, .SelectTrack { index: 0u64 })
+        assert s.is_playing
+
+        let _ = apply_remote_cmd(mut s, .Pause, ui.Cmds.new<Msg>())
+        assert !s.is_playing
+        // Pausing again is idempotent.
+        let _ = apply_remote_cmd(mut s, .Pause, ui.Cmds.new<Msg>())
+        assert !s.is_playing
+
+        let _ = apply_remote_cmd(mut s, .Play, ui.Cmds.new<Msg>())
+        assert s.is_playing
+
+        let _ = apply_remote_cmd(mut s, .Seek { seconds: 42.5 }, ui.Cmds.new<Msg>())
+        assert s.position_s == 42.5
+
+        let _ = apply_remote_cmd(mut s, .Next, ui.Cmds.new<Msg>())
+        assert s.current == .Some(1u64)
+
+        let _ = apply_remote_cmd(mut s, .ToggleShuffle, ui.Cmds.new<Msg>())
+        assert s.shuffle
+
+        let _ = apply_remote_cmd(mut s, .CycleRepeat, ui.Cmds.new<Msg>())
+        assert s.repeat is .All
+
+        let _ = apply_remote_cmd(mut s, .ShowWindow, ui.Cmds.new<Msg>())
+        assert s.show_window_req
+    }
+}
+
+test "update toggles tabs and loads sidecar or embedded lyrics" {
+    provide { Playback.Memory, ui.desktop.Host.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/album")?
+        std.sys.write_text("/album/01 - Artist - Track.mp3", "audio")?
+        MemPlaybackCtrl.set_embedded_lyrics(.Some("[00:02.00]Embedded synced"))
+
+        let s = State {}
+        let _ = send_msg(mut s, .LoadFolder { path: "/album" })
+        assert s.lyrics.kind is .Synced
+        assert s.lyrics.lines[0u64].text == "Embedded synced"
+        assert s.np_dirty
+        assert s.artwork_dirty
+
+        let _ = send_msg(mut s, .ToggleTab)
+        assert s.tab is .Lyrics
+        let _ = send_msg(mut s, .SeekToSeconds { seconds: 2.0 })
+        assert s.position_s == 2.0
+        let _ = send_msg(mut s, .SearchChanged { text: "Track" })
+        assert s.tab is .Queue
+    }
+}
