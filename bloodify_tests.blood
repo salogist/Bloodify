@@ -63,24 +63,24 @@ test "scan_folder finds supported audio files recursively in sorted order" {
 }
 
 test "compute_next_index respects repeat modes and shuffle bounds" {
-    let (n1, _) = compute_next_index(.Some(2u64), 3u64, .Off, false, 1u64, true)
+    let (n1, _) = compute_next_index(.Some(2u64), 3u64, .Off, false, 1u64, .Auto)
     assert n1 is .None
 
-    let (n2, _) = compute_next_index(.Some(2u64), 3u64, .All, false, 1u64, true)
+    let (n2, _) = compute_next_index(.Some(2u64), 3u64, .All, false, 1u64, .Auto)
     assert n2 == .Some(0u64)
 
-    let (n3, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, true)
+    let (n3, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, .Auto)
     assert n3 == .Some(1u64)
 
     // Manual next overrides Repeat.One.
-    let (n4, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, false)
+    let (n4, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, .Manual)
     assert n4 == .Some(2u64)
 
     // Invariant: shuffle never exceeds bounds or immediately repeats when count > 1.
     let seed: u64 = 42u64
     for count in 2u64..25u64 {
         for cur in 0u64..count {
-            let (next, s2) = compute_next_index(.Some(cur), count, .All, true, seed, true)
+            let (next, s2) = compute_next_index(.Some(cur), count, .All, true, seed, .Auto)
             seed = s2
             let .Some(idx) = next else {
                 assert false

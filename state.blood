@@ -69,7 +69,7 @@ priv fn folder_label(path: str) -> str {
 priv fn schedule_tick(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if s.is_playing && !s.tick_armed {
         s.tick_armed = true
-        cmds.after(std.time.millis(TICK_INTERVAL_MS), .Tick)
+        cmds.after(std.time.millis(TICK_INTERVAL_MS.to_i64()), .Tick)
     }
 }
 
@@ -108,14 +108,19 @@ priv fn push_spectrum(mut s: State, level: f32) {
 priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { Playback } {
     if index >= s.tracks.len() { return }
     let path = s.tracks[index].path.clone()
-    let load_res = try { Playback.load(path); .Ok(()) } catch { err => .Err(err) }
-    match load_res {
-        .Err(err) => {
+    let load_err: Option<AudioError> = try {
+        Playback.load(path)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    match move load_err {
+        .Some(err) => {
             s.is_playing = false
             clear_spectrum(mut s)
-            s.error = .Some(format_audio_error(err))
+            s.error = .Some(format_audio_error(move err))
         }
-        .Ok(_) => {
+        .None => {
             Playback.set_volume(effective_volume(s))
             let dur = Playback.duration()
             s.current = .Some(index)
@@ -124,44 +129,53 @@ priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { 
             if dur > 0.0 {
                 s.tracks[index].duration_s = dur
             }
-            let play_res = try { Playback.play(); .Ok(()) } catch { err => .Err(err) }
-            match play_res {
-                .Ok(_) => {
+            let play_err: Option<AudioError> = try {
+                Playback.play()?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            match move play_err {
+                .None => {
                     s.is_playing = true
                     s.error = .None
                     schedule_tick(mut s, mut cmds)
                 }
-                .Err(err) => {
+                .Some(err) => {
                     s.is_playing = false
                     clear_spectrum(mut s)
-                    s.error = .Some(format_audio_error(err))
+                    s.error = .Some(format_audio_error(move err))
                 }
             }
         }
     }
 }
 
-priv fn format_audio_error(err: AudioError) -> str {
-    match err {
+priv fn format_audio_error(move err: AudioError) -> str {
+    match move err {
         .Unsupported => "Audio playback is not supported on this platform."
-        .InvalidPath { message } => message
-        .LoadFailed { message } => message
-        .PlayFailed { message } => message
+        .InvalidPath { message } => move message
+        .LoadFailed { message } => move message
+        .PlayFailed { message } => move message
     }
 }
 
-priv fn format_desktop_error(err: ui.desktop.Error) -> str {
-    match err {
+priv fn format_desktop_error(move err: ui.desktop.Error) -> str {
+    match move err {
         .Unsupported => "Native file dialogs are not supported on this platform."
-        .InvalidUrl { message } => message
-        .InvalidInput { message } => message
-        .Failed { message } => message
+        .InvalidUrl { message } => move message
+        .InvalidInput { message } => move message
+        .Failed { message } => move message
     }
 }
 
 priv fn load_folder_into(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { Playback, std.sys.Fs } {
-    let scanned = try { .Ok(scan_folder(path)) } catch { err => .Err(err) }
-    match scanned {
+    let scanned: Result<Vec<Track>, std.sys.IoError> = try {
+        Result.Ok(scan_folder(path)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match move scanned {
         .Err(err) => {
             s.error = .Some("Could not open folder: $err")
         }
@@ -178,6 +192,12 @@ priv fn load_folder_into(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs 
                 s.tracks = []
                 s.error = .Some("No supported audio files found in ${s.folder_name}.")
             } else {
+                for i in 0..found.len() {
+                    let dur = Playback.probe_duration(found[i].path)
+                    if dur > 0.0 {
+                        found[i].duration_s = dur
+                    }
+                }
                 s.tracks = move found
                 s.error = .None
                 load_and_play(mut s, 0u64, mut cmds)
@@ -192,6 +212,10 @@ priv fn append_files(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) need
     for i in 0..paths.len() {
         let p = paths[i]
         if parse_track_metadata(p) is .Some(track) {
+            let dur = Playback.probe_duration(track.path)
+            if dur > 0.0 {
+                track.duration_s = dur
+            }
             if first_new is .None {
                 first_new = .Some(s.tracks.len())
             }
@@ -226,9 +250,13 @@ pub fn update(
                 can_choose_directories: true
                 allows_multiple: false
             }
-            let picked = try { .Ok(ui.desktop.open_files(opts)?) } catch { err => .Err(err) }
-            match picked {
-                .Err(err) => s.error = .Some(format_desktop_error(err))
+            let picked: Result<Option<Vec<str>>, ui.desktop.Error> = try {
+                Result.Ok(ui.desktop.open_files(opts)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match move picked {
+                .Err(err) => s.error = .Some(format_desktop_error(move err))
                 .Ok(.Some(paths)) => {
                     if !paths.is_empty() {
                         load_folder_into(mut s, paths[0u64], mut cmds)
@@ -246,9 +274,13 @@ pub fn update(
                 allows_multiple: true
                 allowed_extensions: ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "caf"]
             }
-            let picked = try { .Ok(ui.desktop.open_files(opts)?) } catch { err => .Err(err) }
-            match picked {
-                .Err(err) => s.error = .Some(format_desktop_error(err))
+            let picked: Result<Option<Vec<str>>, ui.desktop.Error> = try {
+                Result.Ok(ui.desktop.open_files(opts)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match move picked {
+                .Err(err) => s.error = .Some(format_desktop_error(move err))
                 .Ok(.Some(paths)) => append_files(mut s, paths, mut cmds)
                 .Ok(.None) => {}
             }
@@ -268,14 +300,14 @@ pub fn update(
                 s.position_s = Playback.position()
                 clear_spectrum(mut s)
             } else {
-                let res = try { Playback.play(); .Ok(()) } catch { err => .Err(err) }
-                match res {
-                    .Ok(_) => {
+                let res: Option<AudioError> = try { Playback.play()?; Option.None } catch { err => Option.Some(err) }
+                match move res {
+                    .None => {
                         s.is_playing = true
                         s.error = .None
                         schedule_tick(mut s, mut cmds)
                     }
-                    .Err(err) => s.error = .Some(format_audio_error(err))
+                    .Some(err) => s.error = .Some(format_audio_error(move err))
                 }
             }
         }
@@ -287,7 +319,7 @@ pub fn update(
         }
         .Next => {
             let (next_idx, next_rng) = compute_next_index(
-                s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, false,
+                s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, .Manual,
             )
             s.rng_seed = next_rng
             if next_idx is .Some(idx) {
@@ -352,7 +384,7 @@ pub fn update(
             if s.is_playing {
                 if Playback.did_finish() {
                     let (next_idx, next_rng) = compute_next_index(
-                        s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, true,
+                        s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, .Auto,
                     )
                     s.rng_seed = next_rng
                     match next_idx {
