@@ -1,0 +1,387 @@
+/// Elm-style application state, messages, and effect-isolated reducer (`update`).
+namespace bloodify
+
+pub const TICK_INTERVAL_MS: u64 = 120u64
+pub const SEEK_STEP_S: f64 = 5.0
+pub const VOLUME_STEP: f32 = 0.05
+pub const PREV_RESTART_THRESHOLD_S: f64 = 3.0
+pub const SPECTRUM_BARS: u64 = 24u64
+
+@derive(Eq, Show)
+pub enum Msg {
+    OpenFolder
+    AddFiles
+    LoadFolder { path: str }
+    SearchChanged { text: str }
+    ClearSearch
+    SelectTrack { index: u64 }
+    TogglePlayPause
+    Stop
+    Next
+    Prev
+    SeekRatio { ratio: f32 }
+    SeekDelta { seconds: f64 }
+    SetVolume { volume: f32 }
+    AdjustVolume { delta: f32 }
+    ToggleMute
+    ToggleShuffle
+    CycleRepeat
+    Tick
+    ClearError
+    Quit
+}
+
+pub struct State {
+    pub tracks: Vec<Track> = []
+    pub current: Option<u64> = .None
+    pub folder_name: str = ""
+    pub search: str = ""
+    pub is_playing: bool = false
+    pub position_s: f64 = 0.0
+    pub duration_s: f64 = 0.0
+    pub volume: f32 = 0.8
+    pub muted: bool = false
+    pub pre_mute_volume: f32 = 0.8
+    pub shuffle: bool = false
+    pub repeat: RepeatMode = .Off
+    pub rng_seed: u64 = 0x51a7c3d9b4e2f107u64
+    pub meter_level: f32 = 0.0
+    pub spectrum: [f32; 24] = [0.0; 24]
+    pub tick_phase: u64 = 0u64
+    pub error: Option<str> = .None
+    pub tick_armed: bool = false
+}
+
+priv fn clamp_volume(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.8 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn effective_volume(s: State) -> f32 {
+    if s.muted { 0.0 } else { s.volume }
+}
+
+priv fn folder_label(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.file_name_in(flavor, path) catch { NotFound {} => path.clone() }
+}
+
+priv fn schedule_tick(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_playing && !s.tick_armed {
+        s.tick_armed = true
+        cmds.after(std.time.millis(TICK_INTERVAL_MS), .Tick)
+    }
+}
+
+priv fn clear_spectrum(mut s: State) {
+    s.meter_level = 0.0
+    for i in 0..SPECTRUM_BARS {
+        s.spectrum[i] = 0.0
+    }
+}
+
+/// Shifts spectrum history and synthesizes per-bar visual energy from the live RMS level.
+priv fn push_spectrum(mut s: State, level: f32) {
+    let lvl = if !std.f32.is_finite(level) {
+        0.0
+    } else if level < 0.0 {
+        0.0
+    } else if level > 1.0 {
+        1.0
+    } else {
+        level
+    }
+    s.meter_level = lvl
+    s.tick_phase += 1u64
+    let phase = s.tick_phase.to_f32()
+    for i in 0..SPECTRUM_BARS {
+        let fi = i.to_f32()
+        // Mild wave shaping around live RMS power (single-band AVAudioPlayer metering).
+        let envelope = 1.0 - std.f32.abs(fi - 11.5) / 14.0
+        let ripple = 0.62 + 0.38 * std.f32.sin(phase * 0.65 + fi * 0.72)
+        let target = lvl * std.num.max<f32>(0.25, envelope) * ripple
+        let prev = s.spectrum[i]
+        s.spectrum[i] = if target > prev { target } else { prev * 0.72 + target * 0.28 }
+    }
+}
+
+priv fn load_and_play(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>) needs { Playback } {
+    if index >= s.tracks.len() { return }
+    let path = s.tracks[index].path.clone()
+    let load_res = try { Playback.load(path); .Ok(()) } catch { err => .Err(err) }
+    match load_res {
+        .Err(err) => {
+            s.is_playing = false
+            clear_spectrum(mut s)
+            s.error = .Some(format_audio_error(err))
+        }
+        .Ok(_) => {
+            Playback.set_volume(effective_volume(s))
+            let dur = Playback.duration()
+            s.current = .Some(index)
+            s.position_s = 0.0
+            s.duration_s = dur
+            if dur > 0.0 {
+                s.tracks[index].duration_s = dur
+            }
+            let play_res = try { Playback.play(); .Ok(()) } catch { err => .Err(err) }
+            match play_res {
+                .Ok(_) => {
+                    s.is_playing = true
+                    s.error = .None
+                    schedule_tick(mut s, mut cmds)
+                }
+                .Err(err) => {
+                    s.is_playing = false
+                    clear_spectrum(mut s)
+                    s.error = .Some(format_audio_error(err))
+                }
+            }
+        }
+    }
+}
+
+priv fn format_audio_error(err: AudioError) -> str {
+    match err {
+        .Unsupported => "Audio playback is not supported on this platform."
+        .InvalidPath { message } => message
+        .LoadFailed { message } => message
+        .PlayFailed { message } => message
+    }
+}
+
+priv fn format_desktop_error(err: ui.desktop.Error) -> str {
+    match err {
+        .Unsupported => "Native file dialogs are not supported on this platform."
+        .InvalidUrl { message } => message
+        .InvalidInput { message } => message
+        .Failed { message } => message
+    }
+}
+
+priv fn load_folder_into(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { Playback, std.sys.Fs } {
+    let scanned = try { .Ok(scan_folder(path)) } catch { err => .Err(err) }
+    match scanned {
+        .Err(err) => {
+            s.error = .Some("Could not open folder: $err")
+        }
+        .Ok(found) => {
+            Playback.stop()
+            s.is_playing = false
+            s.position_s = 0.0
+            s.duration_s = 0.0
+            s.current = .None
+            clear_spectrum(mut s)
+            s.folder_name = folder_label(path)
+            s.search = ""
+            if found.is_empty() {
+                s.tracks = []
+                s.error = .Some("No supported audio files found in ${s.folder_name}.")
+            } else {
+                s.tracks = move found
+                s.error = .None
+                load_and_play(mut s, 0u64, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn append_files(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { Playback } {
+    let first_new: Option<u64> = .None
+    let added: u64 = 0u64
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if parse_track_metadata(p) is .Some(track) {
+            if first_new is .None {
+                first_new = .Some(s.tracks.len())
+            }
+            s.tracks.push(move track)
+            added += 1u64
+        }
+    }
+    if added == 0u64 {
+        s.error = .Some("Selected files are not supported audio formats.")
+        return
+    }
+    s.error = .None
+    if s.current is .None {
+        if first_new is .Some(idx) {
+            load_and_play(mut s, idx, mut cmds)
+        }
+    }
+}
+
+/// Applies one message to `s`, returning commands for the `pkg/ui` runner.
+pub fn update(
+    mut s: State,
+    move msg: Msg,
+    move cmds: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> needs { Playback, ui.desktop.Host, std.sys.Fs } {
+    match move msg {
+        .OpenFolder => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open Music Folder")
+                prompt: .Some("Open")
+                can_choose_files: false
+                can_choose_directories: true
+                allows_multiple: false
+            }
+            let picked = try { .Ok(ui.desktop.open_files(opts)?) } catch { err => .Err(err) }
+            match picked {
+                .Err(err) => s.error = .Some(format_desktop_error(err))
+                .Ok(.Some(paths)) => {
+                    if !paths.is_empty() {
+                        load_folder_into(mut s, paths[0u64], mut cmds)
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .AddFiles => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Add Audio Files")
+                prompt: .Some("Add")
+                can_choose_files: true
+                can_choose_directories: false
+                allows_multiple: true
+                allowed_extensions: ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "caf"]
+            }
+            let picked = try { .Ok(ui.desktop.open_files(opts)?) } catch { err => .Err(err) }
+            match picked {
+                .Err(err) => s.error = .Some(format_desktop_error(err))
+                .Ok(.Some(paths)) => append_files(mut s, paths, mut cmds)
+                .Ok(.None) => {}
+            }
+        }
+        .LoadFolder { path } => load_folder_into(mut s, path, mut cmds)
+        .SearchChanged { text } => s.search = move text
+        .ClearSearch => s.search = ""
+        .SelectTrack { index } => load_and_play(mut s, index, mut cmds)
+        .TogglePlayPause => {
+            if s.current is .None {
+                if !s.tracks.is_empty() {
+                    load_and_play(mut s, 0u64, mut cmds)
+                }
+            } else if s.is_playing {
+                Playback.pause()
+                s.is_playing = false
+                s.position_s = Playback.position()
+                clear_spectrum(mut s)
+            } else {
+                let res = try { Playback.play(); .Ok(()) } catch { err => .Err(err) }
+                match res {
+                    .Ok(_) => {
+                        s.is_playing = true
+                        s.error = .None
+                        schedule_tick(mut s, mut cmds)
+                    }
+                    .Err(err) => s.error = .Some(format_audio_error(err))
+                }
+            }
+        }
+        .Stop => {
+            Playback.stop()
+            s.is_playing = false
+            s.position_s = 0.0
+            clear_spectrum(mut s)
+        }
+        .Next => {
+            let (next_idx, next_rng) = compute_next_index(
+                s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, false,
+            )
+            s.rng_seed = next_rng
+            if next_idx is .Some(idx) {
+                load_and_play(mut s, idx, mut cmds)
+            }
+        }
+        .Prev => {
+            if s.current is .Some(_) && s.position_s > PREV_RESTART_THRESHOLD_S {
+                Playback.seek(0.0)
+                s.position_s = 0.0
+            } else if compute_prev_index(s.current, s.tracks.len()) is .Some(idx) {
+                load_and_play(mut s, idx, mut cmds)
+            }
+        }
+        .SeekRatio { ratio } => {
+            if s.current is .Some(_) && s.duration_s > 0.0 {
+                let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                let target = clamped.to_f64() * s.duration_s
+                Playback.seek(target)
+                s.position_s = target
+            }
+        }
+        .SeekDelta { seconds } => {
+            if s.current is .Some(_) && s.duration_s > 0.0 {
+                let raw = s.position_s + seconds
+                let target = if raw < 0.0 { 0.0 } else if raw > s.duration_s { s.duration_s } else { raw }
+                Playback.seek(target)
+                s.position_s = target
+            }
+        }
+        .SetVolume { volume } => {
+            let v = clamp_volume(volume)
+            s.volume = v
+            if v > 0.0 {
+                s.muted = false
+                s.pre_mute_volume = v
+            }
+            Playback.set_volume(effective_volume(s))
+        }
+        .AdjustVolume { delta } => {
+            let base = if s.muted { 0.0 } else { s.volume }
+            let v = clamp_volume(base + delta)
+            s.volume = v
+            s.muted = v == 0.0
+            if v > 0.0 { s.pre_mute_volume = v }
+            Playback.set_volume(effective_volume(s))
+        }
+        .ToggleMute => {
+            if s.muted {
+                s.muted = false
+                s.volume = if s.pre_mute_volume > 0.0 { s.pre_mute_volume } else { 0.8 }
+            } else {
+                s.pre_mute_volume = s.volume
+                s.muted = true
+            }
+            Playback.set_volume(effective_volume(s))
+        }
+        .ToggleShuffle => s.shuffle = !s.shuffle
+        .CycleRepeat => s.repeat = s.repeat.next()
+        .Tick => {
+            s.tick_armed = false
+            if s.is_playing {
+                if Playback.did_finish() {
+                    let (next_idx, next_rng) = compute_next_index(
+                        s.current, s.tracks.len(), s.repeat, s.shuffle, s.rng_seed, true,
+                    )
+                    s.rng_seed = next_rng
+                    match next_idx {
+                        .Some(idx) => load_and_play(mut s, idx, mut cmds)
+                        .None => {
+                            s.is_playing = false
+                            s.position_s = s.duration_s
+                            clear_spectrum(mut s)
+                        }
+                    }
+                } else {
+                    s.position_s = Playback.position()
+                    let dur = Playback.duration()
+                    if dur > 0.0 {
+                        s.duration_s = dur
+                        if s.current is .Some(idx) && idx < s.tracks.len() {
+                            s.tracks[idx].duration_s = dur
+                        }
+                    }
+                    push_spectrum(mut s, Playback.level())
+                    schedule_tick(mut s, mut cmds)
+                }
+            }
+        }
+        .ClearError => s.error = .None
+        .Quit => {
+            Playback.shutdown()
+            cmds.quit()
+        }
+    }
+    move cmds
+}
