@@ -1,0 +1,204 @@
+/// Injectable audio playback service with a native macOS AVFoundation layer
+/// (`Playback.Live`) and a deterministic in-memory test double (`Playback.Memory`).
+namespace bloodify
+
+priv const AUDIO_OK: i32 = 0i32
+priv const AUDIO_ERR_UNSUPPORTED: i32 = -1i32
+priv const AUDIO_ERR_INVALID_ARG: i32 = -2i32
+
+@derive(Eq, Show)
+pub enum AudioError {
+    Unsupported
+    InvalidPath { message: str }
+    LoadFailed { message: str }
+    PlayFailed { message: str }
+}
+
+pub extern service AudioSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn load(path: [u8]) -> i32 = "bloodify_audio_load"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn play() -> i32 = "bloodify_audio_play"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn pause() = "bloodify_audio_pause"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn stop() = "bloodify_audio_stop"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn seek(seconds: f64) = "bloodify_audio_seek"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn set_volume(volume: f32) = "bloodify_audio_set_volume"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn position() -> f64 = "bloodify_audio_position"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn duration() -> f64 = "bloodify_audio_duration"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn is_playing() -> i32 = "bloodify_audio_is_playing"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn did_finish() -> i32 = "bloodify_audio_did_finish"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn level() -> f32 = "bloodify_audio_level"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn probe_duration(path: [u8]) -> f64 = "bloodify_audio_probe_duration"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn shutdown() = "bloodify_audio_shutdown"
+}
+
+pub service Playback {
+    fn load(path: str) fails { AudioError }
+    fn play() fails { AudioError }
+    fn pause()
+    fn stop()
+    fn seek(seconds: f64)
+    fn set_volume(volume: f32)
+    fn position() -> f64
+    fn duration() -> f64
+    fn is_playing() -> bool
+    fn did_finish() -> bool
+    fn level() -> f32
+    fn probe_duration(path: str) -> f64
+    fn shutdown()
+}
+
+priv fn code_to_error(code: i32, path: str) -> AudioError {
+    if code == AUDIO_ERR_UNSUPPORTED {
+        AudioError.Unsupported
+    } else if code == AUDIO_ERR_INVALID_ARG {
+        AudioError.InvalidPath { message: "Invalid audio path: $path" }
+    } else {
+        AudioError.LoadFailed { message: "Could not load audio file: $path" }
+    }
+}
+
+pub layer Playback.Live: Playback {
+    fn load(path: str) fails { AudioError } {
+        let bs: [u8] = path
+        let code = AudioSys.load(bs)
+        if code != AUDIO_OK { fail code_to_error(code, path) }
+    }
+    fn play() fails { AudioError } {
+        let code = AudioSys.play()
+        if code == AUDIO_ERR_UNSUPPORTED { fail AudioError.Unsupported }
+        if code != AUDIO_OK { fail AudioError.PlayFailed { message: "Playback failed to start" } }
+    }
+    fn pause() { AudioSys.pause() }
+    fn stop() { AudioSys.stop() }
+    fn seek(seconds: f64) { AudioSys.seek(seconds) }
+    fn set_volume(volume: f32) { AudioSys.set_volume(volume) }
+    fn position() -> f64 { AudioSys.position() }
+    fn duration() -> f64 { AudioSys.duration() }
+    fn is_playing() -> bool { AudioSys.is_playing() != 0i32 }
+    fn did_finish() -> bool { AudioSys.did_finish() != 0i32 }
+    fn level() -> f32 { AudioSys.level() }
+    fn probe_duration(path: str) -> f64 {
+        let bs: [u8] = path
+        AudioSys.probe_duration(bs)
+    }
+    fn shutdown() { AudioSys.shutdown() }
+}
+
+priv struct MemPlaybackState {
+    loaded_path: str = ""
+    playing: bool = false
+    finished: bool = false
+    pos: f64 = 0.0
+    dur: f64 = 180.0
+    vol: f32 = 0.8
+    meter: f32 = 0.0
+    fail_load: bool = false
+    load_count: u64 = 0u64
+    play_count: u64 = 0u64
+    pause_count: u64 = 0u64
+    stop_count: u64 = 0u64
+}
+
+pub service MemPlaybackCtrl {
+    fn set_duration(seconds: f64)
+    fn set_position(seconds: f64)
+    fn set_finished(done: bool)
+    fn set_level(meter: f32)
+    fn set_fail_load(should_fail: bool)
+    fn last_path() -> str
+    fn last_volume() -> f32
+    fn load_count() -> u64
+    fn play_count() -> u64
+    fn pause_count() -> u64
+    fn stop_count() -> u64
+}
+
+pub layer Playback.Memory: Playback, MemPlaybackCtrl {
+    let st: Shared<Mutex<MemPlaybackState>> = Shared.new_mutex(MemPlaybackState {})
+
+    fn load(path: str) fails { AudioError } {
+        let failed = st.with_mutex { mut s =>
+            if s.fail_load {
+                true
+            } else {
+                s.loaded_path = path.clone()
+                s.pos = 0.0
+                s.playing = false
+                s.finished = false
+                s.load_count += 1u64
+                false
+            }
+        }
+        if failed { fail AudioError.LoadFailed { message: "Simulated load failure: $path" } }
+    }
+    fn play() fails { AudioError } {
+        st.with_mutex { mut s =>
+            if s.finished { s.pos = 0.0 }
+            s.finished = false
+            s.playing = true
+            s.play_count += 1u64
+        }
+    }
+    fn pause() {
+        st.with_mutex { mut s =>
+            s.playing = false
+            s.pause_count += 1u64
+        }
+    }
+    fn stop() {
+        st.with_mutex { mut s =>
+            s.playing = false
+            s.finished = false
+            s.pos = 0.0
+            s.stop_count += 1u64
+        }
+    }
+    fn seek(seconds: f64) {
+        st.with_mutex { mut s =>
+            let target = if seconds < 0.0 { 0.0 } else if seconds > s.dur { s.dur } else { seconds }
+            s.pos = target
+            s.finished = false
+        }
+    }
+    fn set_volume(volume: f32) {
+        st.with_mutex { mut s =>
+            s.vol = if volume < 0.0 { 0.0 } else if volume > 1.0 { 1.0 } else { volume }
+        }
+    }
+    fn position() -> f64 { st.with_mutex { s => s.pos } }
+    fn duration() -> f64 { st.with_mutex { s => s.dur } }
+    fn is_playing() -> bool { st.with_mutex { s => s.playing } }
+    fn did_finish() -> bool { st.with_mutex { s => s.finished } }
+    fn level() -> f32 { st.with_mutex { s => if s.playing { s.meter } else { 0.0 } } }
+    fn probe_duration(_path: str) -> f64 { st.with_mutex { s => s.dur } }
+    fn shutdown() { st.with_mutex { mut s => s.playing = false } }
+
+    fn set_duration(seconds: f64) { st.with_mutex { mut s => s.dur = seconds } }
+    fn set_position(seconds: f64) { st.with_mutex { mut s => s.pos = seconds } }
+    fn set_finished(done: bool) {
+        st.with_mutex { mut s =>
+            s.finished = done
+            if done { s.playing = false }
+        }
+    }
+    fn set_level(meter: f32) { st.with_mutex { mut s => s.meter = meter } }
+    fn set_fail_load(should_fail: bool) { st.with_mutex { mut s => s.fail_load = should_fail } }
+    fn last_path() -> str { st.with_mutex { s => s.loaded_path.clone() } }
+    fn last_volume() -> f32 { st.with_mutex { s => s.vol } }
+    fn load_count() -> u64 { st.with_mutex { s => s.load_count } }
+    fn play_count() -> u64 { st.with_mutex { s => s.play_count } }
+    fn pause_count() -> u64 { st.with_mutex { s => s.pause_count } }
+    fn stop_count() -> u64 { st.with_mutex { s => s.stop_count } }
+}
