@@ -178,7 +178,7 @@ pub layer Playback.Live: Playback needs { AudioSys } {
         let rgba = Vec.filled<u8>(ARTWORK_MAX_BYTES, 0u8)
         let w: u32 = 0u32
         let h: u32 = 0u32
-        let res = AudioSys.extract_artwork(bs, mut rgba.view_mut(), mut w, mut h)
+        let res = AudioSys.extract_artwork(bs, mut rgba, mut w, mut h)
         if res == 1i32 && w > 0u32 && h > 0u32 {
             .Some(ArtworkData { rgba: move rgba, w, h })
         } else {
@@ -188,7 +188,7 @@ pub layer Playback.Live: Playback needs { AudioSys } {
     fn extract_lyrics(path: str) -> Option<str> {
         let bs: [u8] = path
         let buf = Vec.filled<u8>(LYRICS_MAX_BYTES, 0u8)
-        let n = AudioSys.extract_lyrics(bs, mut buf.view_mut())
+        let n = AudioSys.extract_lyrics(bs, mut buf)
         if n <= 0i32 { return .None }
         let len = n.to_u64()
         let text = std.text.from_utf8_slice(buf.view_of()[0u64..len]) catch { Malformed { .. } => return .None }
