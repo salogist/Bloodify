@@ -1,0 +1,180 @@
+/// Deterministic unit tests for Bloodify using `Playback.Memory`,
+/// `ui.desktop.Host.Memory`, and `std.sys.MemFs`.
+namespace bloodify
+
+priv fn send_msg(mut s: State, move msg: Msg) -> ui.Cmds<Msg> needs { Playback, ui.desktop.Host, std.sys.Fs } {
+    update(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn make_sample_tracks() -> Vec<Track> {
+    [
+        Track { path: "/music/01.mp3", title: "Crimson Tide", artist: "Nightwave", format: "MP3", duration_s: 180.0 },
+        Track { path: "/music/02.flac", title: "Glass Harbor", artist: "Echoform", format: "FLAC", duration_s: 210.0 },
+        Track { path: "/music/03.wav", title: "Iron Pulse", artist: "Nightwave", format: "WAV", duration_s: 120.0 },
+    ]
+}
+
+test "parse_track_metadata handles Artist - Title and track numbers" {
+    let .Some(t1) = parse_track_metadata("/Users/demo/Music/01 - Daft Punk - Voyager.mp3") else {
+        assert false
+        return
+    }
+    assert t1.artist == "Daft Punk"
+    assert t1.title == "Voyager"
+    assert t1.format == "MP3"
+
+    let .Some(t2) = parse_track_metadata("/music/Ambient/02. Dawn.FLAC") else {
+        assert false
+        return
+    }
+    assert t2.artist == "Ambient"
+    assert t2.title == "Dawn"
+    assert t2.format == "FLAC"
+
+    assert parse_track_metadata("/music/cover.jpg") is .None
+    assert parse_track_metadata("/music/notes.txt") is .None
+}
+
+test "format_time formats unknown, seconds, minutes, and hours" {
+    assert format_time(0.0, true) == "--:--"
+    assert format_time(0.0, false) == "0:00"
+    assert format_time(65.0, false) == "1:05"
+    assert format_time(3661.0, false) == "1:01:01"
+    assert format_time(-5.0, true) == "--:--"
+}
+
+test "scan_folder finds supported audio files recursively in sorted order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/rock")?
+        std.sys.Fs.make_dir_all("/lib/.hidden")?
+        std.sys.write_text("/lib/z_last.wav", "wav")?
+        std.sys.write_text("/lib/rock/01 - Band - Song.mp3", "mp3")?
+        std.sys.write_text("/lib/rock/readme.md", "ignored")?
+        std.sys.write_text("/lib/.hidden/secret.mp3", "ignored")?
+
+        let tracks = scan_folder("/lib")?
+        assert tracks.len() == 2u64
+        assert tracks[0u64].path == "/lib/rock/01 - Band - Song.mp3"
+        assert tracks[0u64].artist == "Band"
+        assert tracks[0u64].title == "Song"
+        assert tracks[1u64].path == "/lib/z_last.wav"
+        assert tracks[1u64].format == "WAV"
+    }
+}
+
+test "compute_next_index respects repeat modes and shuffle bounds" {
+    let (n1, _) = compute_next_index(.Some(2u64), 3u64, .Off, false, 1u64, true)
+    assert n1 is .None
+
+    let (n2, _) = compute_next_index(.Some(2u64), 3u64, .All, false, 1u64, true)
+    assert n2 == .Some(0u64)
+
+    let (n3, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, true)
+    assert n3 == .Some(1u64)
+
+    // Manual next overrides Repeat.One.
+    let (n4, _) = compute_next_index(.Some(1u64), 3u64, .One, false, 1u64, false)
+    assert n4 == .Some(2u64)
+
+    // Invariant: shuffle never exceeds bounds or immediately repeats when count > 1.
+    let seed: u64 = 42u64
+    for count in 2u64..25u64 {
+        for cur in 0u64..count {
+            let (next, s2) = compute_next_index(.Some(cur), count, .All, true, seed, true)
+            seed = s2
+            let .Some(idx) = next else {
+                assert false
+                return
+            }
+            assert idx < count
+            assert idx != cur
+        }
+    }
+}
+
+test "update handles folder open, play/pause, seek, mute, and auto-advance" {
+    provide { Playback.Memory, ui.desktop.Host.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        std.sys.write_text("/music/Artist A - Track One.mp3", "a")?
+        std.sys.write_text("/music/Artist B - Track Two.flac", "b")?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/music"]))
+        MemPlaybackCtrl.set_duration(200.0)
+
+        let s = State {}
+        let _ = send_msg(mut s, .OpenFolder)
+        assert s.tracks.len() == 2u64
+        assert s.current == .Some(0u64)
+        assert s.is_playing
+        assert s.tick_armed
+        assert s.error is .None
+        assert MemPlaybackCtrl.load_count() == 1u64
+
+        // Pause and resume
+        let _ = send_msg(mut s, .TogglePlayPause)
+        assert !s.is_playing
+        assert MemPlaybackCtrl.pause_count() == 1u64
+        let _ = send_msg(mut s, .TogglePlayPause)
+        assert s.is_playing
+
+        // Seek ratio & clamped delta
+        let _ = send_msg(mut s, .SeekRatio { ratio: 0.5 })
+        assert s.position_s == 100.0
+        let _ = send_msg(mut s, .SeekDelta { seconds: 500.0 })
+        assert s.position_s == 200.0
+        let _ = send_msg(mut s, .SeekDelta { seconds: -500.0 })
+        assert s.position_s == 0.0
+
+        // Volume & mute preserve prior level
+        let _ = send_msg(mut s, .SetVolume { volume: 0.45 })
+        assert !s.muted
+        let _ = send_msg(mut s, .ToggleMute)
+        assert s.muted
+        assert MemPlaybackCtrl.last_volume() == 0.0
+        let _ = send_msg(mut s, .ToggleMute)
+        assert !s.muted
+        assert s.volume == 0.45
+        assert MemPlaybackCtrl.last_volume() == 0.45
+
+        // Track-end auto-advance on tick
+        MemPlaybackCtrl.set_finished(true)
+        let _ = send_msg(mut s, .Tick)
+        assert s.current == .Some(1u64)
+        assert s.is_playing
+        assert MemPlaybackCtrl.load_count() == 2u64
+
+        // Search filters case-insensitively across artist, title, and format
+        let _ = send_msg(mut s, .SearchChanged { text: "flac" })
+        let hits = filtered_indices(s.tracks, s.search)
+        assert hits.len() == 1u64
+        assert hits[0u64] == 1u64
+
+        // End of queue with Repeat.Off stops cleanly
+        MemPlaybackCtrl.set_finished(true)
+        let _ = send_msg(mut s, .Tick)
+        assert !s.is_playing
+    }
+}
+
+test "update surfaces audio load failures without crashing" {
+    provide { Playback.Memory, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let s = State { tracks: make_sample_tracks() }
+        MemPlaybackCtrl.set_fail_load(true)
+        let _ = send_msg(mut s, .SelectTrack { index: 0u64 })
+        assert !s.is_playing
+        assert s.error is .Some(_)
+    }
+}
+
+test "prev restarts track after threshold else goes to previous" {
+    provide { Playback.Memory, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let s = State { tracks: make_sample_tracks() }
+        let _ = send_msg(mut s, .SelectTrack { index: 1u64 })
+        let _ = send_msg(mut s, .SeekRatio { ratio: 0.5 })
+        let _ = send_msg(mut s, .Prev)
+        assert s.current == .Some(1u64)
+        assert s.position_s == 0.0
+
+        let _ = send_msg(mut s, .Prev)
+        assert s.current == .Some(0u64)
+    }
+}
